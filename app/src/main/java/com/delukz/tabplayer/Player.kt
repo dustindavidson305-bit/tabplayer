@@ -20,8 +20,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * ratio 5, attack 0.004, release 0.18) — instead of v1.1's soft-knee tanh,
  * so chords and overlapping notes are glued together the way Fruity does
  * it rather than squashed or clipped.
+ *
+ * v1.3: full-band playback. With [fullBand] on, every track in the song
+ * plays at once, each through the sound family that fits it (guitar
+ * tracks on a guitar sound, bass on bass, drums on a drum kit, keys on
+ * keys); the selected track still uses the sound the user picked. With
+ * it off, behaviour is exactly v1.2: one track at a time.
  */
 class PlayerEngine {
+
+    /** One playable lane: a track's notes plus the sound they render with. */
+    internal data class PlayLane(
+        val family: SoundFamily,
+        val variant: Int,
+        val events: List<NoteEvent>,
+        val fx: List<Synth.FxSpec>,
+    )
 
     val positionTicks = MutableStateFlow(0L)
     val isPlaying = MutableStateFlow(false)
@@ -38,15 +52,23 @@ class PlayerEngine {
     @Volatile var trainerStartPct: Int = 50
     @Volatile var trainerStepPct: Int = 5
     @Volatile var trainerCapPct: Int = 100
+    /** When true, all tracks play together, each with its own sound. */
+    @Volatile var fullBand: Boolean = false
 
     @Volatile private var currentPct: Int = 100
     @Volatile private var family: SoundFamily = SoundFamily.GUITAR
     @Volatile private var variant: Int = 0
 
     private var song: SongData? = null
-    private var events: List<NoteEvent> = emptyList()
-    private var eventFx: List<Synth.FxSpec> = emptyList()
+    private var lanes: List<PlayLane> = emptyList()
+    private var selectedTrackIndex: Int = 0
+    /** Position of the selected track's lane: its track index in full band, 0 in single-track mode. */
+    private var selectedLanePos: Int = 0
     private var totalTicks: Long = 0
+
+    /** Lanes currently configured, for tests: (family, variant, note count). */
+    internal fun laneInfo(): List<Triple<SoundFamily, Int, Int>> =
+        lanes.map { Triple(it.family, it.variant, it.events.size) }
 
     @Volatile private var posTicks: Double = 0.0
     @Volatile private var running = false
@@ -59,10 +81,22 @@ class PlayerEngine {
         this.song = song
         this.family = family
         this.variant = variant
-        val track = song.tracks.getOrNull(trackIndex)
-        val playable = track?.notes?.filter { !it.tie }?.sortedBy { it.startTick } ?: emptyList()
-        events = playable
-        eventFx = buildFx(playable)
+        this.selectedTrackIndex = trackIndex
+        this.selectedLanePos = if (fullBand) trackIndex else 0
+        lanes = if (fullBand) {
+            // Every track plays, each through the sound family that fits it.
+            // The selected track keeps the sound the user picked.
+            song.tracks.mapIndexed { i, track ->
+                val (fam, varnt) = if (i == trackIndex) family to variant
+                    else defaultFamilyFor(track.kind) to 0
+                val playable = track.notes.filter { !it.tie }.sortedBy { it.startTick }
+                PlayLane(fam, varnt, playable, buildFx(playable))
+            }
+        } else {
+            val track = song.tracks.getOrNull(trackIndex)
+            val playable = track?.notes?.filter { !it.tie }?.sortedBy { it.startTick } ?: emptyList()
+            listOf(PlayLane(family, variant, playable, buildFx(playable)))
+        }
         totalTicks = song.totalTicks
         if (posTicks > totalTicks) seekTo(0)
     }
@@ -120,6 +154,11 @@ class PlayerEngine {
     fun setSound(family: SoundFamily, variant: Int) {
         this.family = family
         this.variant = variant
+        // Live change: re-voice the selected track's lane without rebuilding
+        // the other lanes (their notes and fx are unchanged).
+        lanes = lanes.mapIndexed { i, lane ->
+            if (i == selectedLanePos) lane.copy(family = family, variant = variant) else lane
+        }
     }
 
     /** Called when trainer settings change: restart the ramp from the start %. */
@@ -198,8 +237,12 @@ class PlayerEngine {
         val blockFrames = 1024
         val out = ShortArray(blockFrames)
         val voices = mutableListOf<Voice>()
-        var eventIndex = events.indexOfFirst { it.startTick >= posTicks }
-        if (eventIndex < 0) eventIndex = events.size
+        // One read position per lane, so every track's notes trigger in
+        // the same block when full band is on.
+        val laneIndex = IntArray(lanes.size) { i ->
+            lanes[i].events.indexOfFirst { it.startTick >= posTicks }
+                .takeIf { it >= 0 } ?: lanes[i].events.size
+        }
 
         while (running) {
             val tps = ticksPerSecAt(posTicks.toLong())
@@ -207,36 +250,42 @@ class PlayerEngine {
             val blockStart = posTicks
             val blockEnd = posTicks + blockTicks
 
-            // Trigger events starting in this block.
-            while (eventIndex < events.size && events[eventIndex].startTick < blockEnd) {
-                val ev = events[eventIndex]
-                if (ev.startTick >= blockStart - 0.001) {
-                    val offset = (((ev.startTick - blockStart) / blockTicks) * blockFrames).toInt()
-                        .coerceIn(0, blockFrames - 1)
-                    var durSec = (ev.durationTicks / tps).coerceIn(0.05, 6.0)
-                    if (ev.effects.letRing) {
-                        // Sustain toward the next note on the same string.
-                        val nextStart = events.drop(eventIndex + 1)
-                            .firstOrNull { it.string == ev.string && it.startTick > ev.startTick }
-                            ?.startTick
-                        if (nextStart != null) {
-                            val gapSec = ((nextStart - ev.startTick) / tps).coerceIn(0.0, 6.0)
-                            durSec = maxOf(durSec, minOf(gapSec * 0.95, 6.0))
-                        } else {
-                            durSec = minOf(durSec * 2, 6.0)
+            // Trigger events starting in this block, lane by lane.
+            for ((lanePos, lane) in lanes.withIndex()) {
+                val events = lane.events
+                var eventIndex = laneIndex[lanePos]
+                while (eventIndex < events.size && events[eventIndex].startTick < blockEnd) {
+                    val ev = events[eventIndex]
+                    if (ev.startTick >= blockStart - 0.001) {
+                        val offset = (((ev.startTick - blockStart) / blockTicks) * blockFrames).toInt()
+                            .coerceIn(0, blockFrames - 1)
+                        var durSec = (ev.durationTicks / tps).coerceIn(0.05, 6.0)
+                        if (ev.effects.letRing) {
+                            // Sustain toward the next note on the same string
+                            // in this lane (never across tracks).
+                            val nextStart = events.drop(eventIndex + 1)
+                                .firstOrNull { it.string == ev.string && it.startTick > ev.startTick }
+                                ?.startTick
+                            if (nextStart != null) {
+                                val gapSec = ((nextStart - ev.startTick) / tps).coerceIn(0.0, 6.0)
+                                durSec = maxOf(durSec, minOf(gapSec * 0.95, 6.0))
+                            } else {
+                                durSec = minOf(durSec * 2, 6.0)
+                            }
+                        }
+                        val samples = try {
+                            Synth.renderNote(lane.family, lane.variant, ev.pitch, ev.velocity, durSec, ev.dead,
+                                lane.fx.getOrElse(eventIndex) { Synth.FxSpec() })
+                        } catch (e: Exception) {
+                            null
+                        }
+                        if (samples != null && samples.isNotEmpty()) {
+                            voices.add(Voice(samples, 0, offset))
                         }
                     }
-                    val samples = try {
-                        Synth.renderNote(family, variant, ev.pitch, ev.velocity, durSec, ev.dead,
-                            eventFx.getOrElse(eventIndex) { Synth.FxSpec() })
-                    } catch (e: Exception) {
-                        null
-                    }
-                    if (samples != null && samples.isNotEmpty()) {
-                        voices.add(Voice(samples, 0, offset))
-                    }
+                    eventIndex++
                 }
-                eventIndex++
+                laneIndex[lanePos] = eventIndex
             }
 
             // Mix through Fruity's master chain: 0.92 bus gain into the
@@ -269,8 +318,10 @@ class PlayerEngine {
                 if (loop) {
                     // Wrap to the loop start; a completed pass steps the trainer.
                     posTicks = (if (loopEndTick > 0) loopStartTick else 0L).toDouble()
-                    eventIndex = events.indexOfFirst { it.startTick >= posTicks }
-                    if (eventIndex < 0) eventIndex = events.size
+                    for (i in lanes.indices) {
+                        laneIndex[i] = lanes[i].events.indexOfFirst { it.startTick >= posTicks }
+                            .takeIf { it >= 0 } ?: lanes[i].events.size
+                    }
                     voices.clear()
                     loopPass.value = loopPass.value + 1
                     if (trainerEnabled && currentPct < trainerCapPct) {

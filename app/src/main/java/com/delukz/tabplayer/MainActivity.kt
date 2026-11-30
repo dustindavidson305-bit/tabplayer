@@ -77,6 +77,7 @@ private fun TabPlayerApp() {
     var trackIndex by remember { mutableIntStateOf(0) }
     var family by remember { mutableStateOf(SoundFamily.GUITAR) }
     var variant by remember { mutableIntStateOf(0) }
+    var fullBand by remember { mutableStateOf(false) }
     var bpm by remember { mutableIntStateOf(song.tempoBpm) }
     var loop by remember { mutableStateOf(false) }
     // Practice loop + tempo trainer
@@ -95,7 +96,8 @@ private fun TabPlayerApp() {
 
     DisposableEffect(Unit) { onDispose { engine.release() } }
 
-    LaunchedEffect(song, trackIndex, family, variant) {
+    LaunchedEffect(song, trackIndex, family, variant, fullBand) {
+        engine.fullBand = fullBand
         engine.configure(song, trackIndex, family, variant)
     }
     LaunchedEffect(bpm) { engine.bpm = bpm }
@@ -183,6 +185,26 @@ private fun TabPlayerApp() {
                         variant = 0
                     },
                     label = { Text(t.name.ifBlank { "Track ${i + 1}" }) },
+                )
+            }
+        }
+
+        // Full band: every track plays together, each with its own sound.
+        if (song.tracks.size > 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = fullBand,
+                    onClick = { fullBand = !fullBand },
+                    label = { Text("Full band") },
+                )
+                Text(
+                    if (fullBand) "All ${song.tracks.size} tracks play together — each with its own sound"
+                    else "One track at a time — tap to hear the whole band",
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         }
@@ -348,7 +370,9 @@ private fun TabPlayerApp() {
             }
         }
         Text(
-            "Song tempo: ${song.tempoBpm} BPM • Tap the score to jump • One track plays at a time",
+            "Song tempo: ${song.tempoBpm} BPM • Tap the score to jump • " +
+                if (fullBand) "Full band: every track plays together"
+                else "One track plays at a time",
             style = MaterialTheme.typography.bodySmall,
         )
     }
