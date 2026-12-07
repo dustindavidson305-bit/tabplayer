@@ -78,6 +78,7 @@ private fun TabPlayerApp() {
     var family by remember { mutableStateOf(SoundFamily.GUITAR) }
     var variant by remember { mutableIntStateOf(0) }
     var fullBand by remember { mutableStateOf(false) }
+    var reverbPct by remember { mutableIntStateOf(FruityReverb.DEFAULT_SEND_PCT) }
     var bpm by remember { mutableIntStateOf(song.tempoBpm) }
     var loop by remember { mutableStateOf(false) }
     // Practice loop + tempo trainer
@@ -101,6 +102,7 @@ private fun TabPlayerApp() {
         engine.configure(song, trackIndex, family, variant)
     }
     LaunchedEffect(bpm) { engine.bpm = bpm }
+    LaunchedEffect(reverbPct) { engine.reverbSendPct = reverbPct }
     LaunchedEffect(loop) { engine.loop = loop }
     LaunchedEffect(song, loopStartBar, loopEndBar) {
         val s = song.measures.getOrNull(loopStartBar - 1)
@@ -284,6 +286,17 @@ private fun TabPlayerApp() {
                 modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
             )
             Text("$bpm BPM", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+        }
+        // Reverb: Fruity McLoops' convolver room, 0% = dry.
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Text("Reverb", style = MaterialTheme.typography.bodyMedium)
+            Slider(
+                value = reverbPct.toFloat(),
+                onValueChange = { reverbPct = it.toInt() },
+                valueRange = 0f..90f,
+                modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+            )
+            Text(if (reverbPct == 0) "Off" else "$reverbPct%", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
         }
         // Practice loop: bar range + tempo trainer
         Row(

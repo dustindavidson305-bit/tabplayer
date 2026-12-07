@@ -15,6 +15,8 @@ measure by measure.
   - Bass: Fingered, Picked, Slap, Fretless, Synth Bass
   - Drums: Rock, Pop, Electronic, Jazz and Lo-Fi kits
   - Keyboard: Grand Piano, Electric Piano, Organ, Music Box, Synth Lead
+- **Full band + reverb**: hear every track together, each with its own sound,
+  through Fruity McLoops' convolver reverb room (Reverb slider, 0% = dry).
 - **Multi-track files**: pick which track to view and play; guitar, bass,
   drum and keyboard tracks are recognised automatically.
 - **Built-in demo**: "Ode to Joy" with a guitar and a drum track.

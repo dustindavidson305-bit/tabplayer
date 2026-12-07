@@ -26,6 +26,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * tracks on a guitar sound, bass on bass, drums on a drum kit, keys on
  * keys); the selected track still uses the sound the user picked. With
  * it off, behaviour is exactly v1.2: one track at a time.
+ *
+ * v1.4: Fruity McLoops' convolver reverb as a send/return on the mix
+ * (see Reverb.kt): the dry mix feeds the convolver at [reverbSendPct]
+ * percent and the wet return (0.9, Fruity's revWet) joins the dry mix
+ * ahead of the 0.92 bus and master compressor, where Fruity puts it.
+ * At 0% the convolver is bypassed and playback is exactly v1.3. The
+ * last notes' tail rings out briefly after the song ends instead of
+ * being cut off.
  */
 class PlayerEngine {
 
@@ -54,6 +62,8 @@ class PlayerEngine {
     @Volatile var trainerCapPct: Int = 100
     /** When true, all tracks play together, each with its own sound. */
     @Volatile var fullBand: Boolean = false
+    /** Reverb send in % (0 = dry, max 90 like Fruity's reverb mix slider). */
+    @Volatile var reverbSendPct: Int = FruityReverb.DEFAULT_SEND_PCT
 
     @Volatile private var currentPct: Int = 100
     @Volatile private var family: SoundFamily = SoundFamily.GUITAR
@@ -235,6 +245,9 @@ class PlayerEngine {
         val sr = Synth.SAMPLE_RATE
         val compressor = MasterCompressor(sr = sr)
         val blockFrames = 1024
+        val reverb = FruityReverb(sr, blockFrames)
+        val dryBlock = FloatArray(blockFrames)
+        var tailBlocks = -1 // >= 0 while the end-of-song tail rings out
         val out = ShortArray(blockFrames)
         val voices = mutableListOf<Voice>()
         // One read position per lane, so every track's notes trigger in
@@ -288,10 +301,7 @@ class PlayerEngine {
                 laneIndex[lanePos] = eventIndex
             }
 
-            // Mix through Fruity's master chain: 0.92 bus gain into the
-            // DynamicsCompressor (Fruity settings), plus a soft ceiling
-            // that only touches the first milliseconds of extreme onsets
-            // the compressor's 4 ms attack can't fully catch.
+            // Dry mix for this block.
             for (f in 0 until blockFrames) {
                 var sum = 0f
                 for (vi in voices.indices) {
@@ -301,6 +311,19 @@ class PlayerEngine {
                         v.cursor++
                     }
                 }
+                dryBlock[f] = sum
+            }
+            // Fruity's reverb send/return: wet joins the dry mix ahead
+            // of the master chain. Bypassed entirely at 0% (dry = v1.3);
+            // turning it up mid-song builds the room from that point.
+            val sendPct = reverbSendPct.coerceIn(0, 90)
+            val wetBlock = if (sendPct > 0) reverb.processBlock(dryBlock, sendPct / 100f) else null
+            // Mix through Fruity's master chain: 0.92 bus gain into the
+            // DynamicsCompressor (Fruity settings), plus a soft ceiling
+            // that only touches the first milliseconds of extreme onsets
+            // the compressor's 4 ms attack can't fully catch.
+            for (f in 0 until blockFrames) {
+                val sum = dryBlock[f] + (wetBlock?.get(f) ?: 0f)
                 val y = softCeiling(compressor.process(sum * 0.92f))
                 out[f] = (y.coerceIn(-1f, 1f) * 32767).toInt().toShort()
             }
@@ -328,10 +351,18 @@ class PlayerEngine {
                         currentPct = minOf(trainerCapPct, currentPct + trainerStepPct)
                         speedPct.value = currentPct
                     }
+                } else if (tailBlocks < 0) {
+                    // Song over: let the last notes and the reverb tail
+                    // ring out (~1.2 s) instead of cutting them off.
+                    tailBlocks = sr * 12 / 10 / blockFrames
+                    posTicks = totalTicks.toDouble()
+                    positionTicks.value = posTicks.toLong()
+                } else if (tailBlocks > 0) {
+                    tailBlocks--
+                    posTicks = totalTicks.toDouble()
                 } else {
                     posTicks = totalTicks.toDouble()
                     positionTicks.value = posTicks.toLong()
-                    // Let the tail ring briefly, then finish.
                     running = false
                     isPlaying.value = false
                     break
